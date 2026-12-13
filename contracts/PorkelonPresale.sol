@@ -3,7 +3,7 @@ pragma solidity ^0.8.24;
 
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/access/Ownable2Step.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import "@openzeppelin/contracts/utils/Pausable.sol";
 
@@ -41,14 +41,16 @@ import "@openzeppelin/contracts/utils/Pausable.sol";
  *      Rates are expressed as WHOLE PORK per WHOLE payment token
  *      (e.g. maticRate = 100_000 means 1 MATIC buys 100,000 PORK).
  */
-contract PorkelonPresale is Ownable, ReentrancyGuard, Pausable {
+contract PorkelonPresale is Ownable2Step, ReentrancyGuard, Pausable {
     using SafeERC20 for IERC20;
 
     /// @notice The existing PORK token being sold (18 decimals).
     IERC20 public immutable pork;
     /// @notice USDT accepted as payment (6 decimals).
     IERC20 public immutable usdt;
-    /// @notice Destination for all MATIC/USDT proceeds.
+    /// @notice Destination for all MATIC/USDT proceeds. MUST be a plain
+    ///         EOA (or a contract proven to accept native token): a wallet
+    ///         that rejects MATIC reverts every buyWithMatic (audit L-1).
     address public wallet;
 
     /// @notice Whole PORK per 1 whole MATIC.
@@ -108,10 +110,23 @@ contract PorkelonPresale is Ownable, ReentrancyGuard, Pausable {
         require(c.pork != address(0), "PorkelonPresale: zero PORK address");
         require(c.usdt != address(0), "PorkelonPresale: zero USDT address");
         require(c.wallet != address(0), "PorkelonPresale: zero wallet address");
+        require(c.pork != c.usdt, "PorkelonPresale: PORK and USDT must differ");
         require(c.maticRate > 0, "PorkelonPresale: zero MATIC rate");
         require(c.usdtRate > 0, "PorkelonPresale: zero USDT rate");
         require(c.cap > 0, "PorkelonPresale: zero cap");
         require(c.perWalletCap > 0, "PorkelonPresale: zero per-wallet cap");
+        require(
+            c.perWalletCap <= c.cap,
+            "PorkelonPresale: per-wallet cap exceeds total cap"
+        );
+        require(
+            c.minPurchaseMatic > 0,
+            "PorkelonPresale: zero min MATIC purchase"
+        );
+        require(
+            c.minPurchaseUsdt > 0,
+            "PorkelonPresale: zero min USDT purchase"
+        );
         require(
             c.minPurchaseMatic <= c.maxPurchaseMatic,
             "PorkelonPresale: MATIC min > max"
@@ -141,12 +156,27 @@ contract PorkelonPresale is Ownable, ReentrancyGuard, Pausable {
     // Views
     // ------------------------------------------------------------------
 
-    /// @notice True while inside the sale window and under the total cap.
+    /// @notice True only while a buy can actually fill: inside the sale
+    ///         window, not paused, and holding enough sellable PORK for
+    ///         at least one minimum-size buy (audit L-5).
     function isActive() external view returns (bool) {
-        return
-            block.timestamp >= startTime &&
-            block.timestamp <= endTime &&
-            totalSold < cap;
+        if (paused()) return false;
+        if (block.timestamp < startTime || block.timestamp > endTime) {
+            return false;
+        }
+        uint256 minFill = getPorkForMatic(minPurchaseMatic);
+        uint256 minFillUsdt = getPorkForUsdt(minPurchaseUsdt);
+        if (minFillUsdt < minFill) minFill = minFillUsdt;
+        return sellable() >= minFill;
+    }
+
+    /// @notice PORK (18-dec units) that can actually still be sold: the
+    ///         lesser of remaining cap and the allocation balance held.
+    ///         Front-ends should display this, not remainingCap() alone.
+    function sellable() public view returns (uint256) {
+        uint256 headroom = cap - totalSold;
+        uint256 balance = pork.balanceOf(address(this));
+        return balance < headroom ? balance : headroom;
     }
 
     /// @notice PORK (18-dec units) received for `maticAmount` wei.
@@ -163,7 +193,8 @@ contract PorkelonPresale is Ownable, ReentrancyGuard, Pausable {
         return usdtAmount * usdtRate * 1e12;
     }
 
-    /// @notice PORK still available under the total cap (18-dec units).
+    /// @notice Cap headroom only (18-dec units). This is NOT the sellable
+    ///         amount if the allocation is underfunded — see sellable().
     function remainingCap() external view returns (uint256) {
         return cap - totalSold;
     }
@@ -181,7 +212,7 @@ contract PorkelonPresale is Ownable, ReentrancyGuard, Pausable {
         uint256 porkAmount = getPorkForMatic(msg.value);
         _recordPurchase(msg.sender, porkAmount);
 
-        pork.safeTransfer(msg.sender, porkAmount);
+        _deliverPork(msg.sender, porkAmount);
 
         (bool ok, ) = payable(wallet).call{value: msg.value}("");
         require(ok, "PorkelonPresale: MATIC forward failed");
@@ -201,7 +232,7 @@ contract PorkelonPresale is Ownable, ReentrancyGuard, Pausable {
         _recordPurchase(msg.sender, porkAmount);
 
         usdt.safeTransferFrom(msg.sender, wallet, usdtAmount);
-        pork.safeTransfer(msg.sender, porkAmount);
+        _deliverPork(msg.sender, porkAmount);
 
         emit Purchased(msg.sender, 0, usdtAmount, porkAmount);
     }
@@ -210,6 +241,9 @@ contract PorkelonPresale is Ownable, ReentrancyGuard, Pausable {
      * @dev Shared purchase checks + accounting. Runs before any token
      *      movement; a later transfer failure reverts the whole buy, so
      *      accounting can never drift from actual deliveries.
+     *      Exact-fit only, no partial fills (audit L-4, accepted): a buy
+     *      that overshoots cap/per-wallet/allocation reverts whole, so
+     *      the buy UI must size orders to the remaining sellable amount.
      */
     function _recordPurchase(address buyer, uint256 porkAmount) internal {
         require(block.timestamp >= startTime, "PorkelonPresale: not started");
@@ -232,15 +266,43 @@ contract PorkelonPresale is Ownable, ReentrancyGuard, Pausable {
         totalSold += porkAmount;
     }
 
+    /**
+     * @dev Deliver PORK and verify the buyer actually received the full
+     *      quoted amount (audit M-1). If PORK ever becomes a fee-taking
+     *      token (it sits behind an upgradeable proxy), a short delivery
+     *      reverts the whole buy instead of silently shorting the buyer
+     *      while events/accounting claim the full amount.
+     */
+    function _deliverPork(address buyer, uint256 porkAmount) internal {
+        uint256 balanceBefore = pork.balanceOf(buyer);
+        pork.safeTransfer(buyer, porkAmount);
+        require(
+            pork.balanceOf(buyer) - balanceBefore >= porkAmount,
+            "PorkelonPresale: PORK delivery shortfall"
+        );
+    }
+
     // ------------------------------------------------------------------
     // Owner controls
     // ------------------------------------------------------------------
 
     /// @notice Start the sale immediately instead of waiting for startTime.
+    /// @dev Launch-early only, once (audit L-2): cannot be called after
+    ///      the sale has started, so startTime can never be reset
+    ///      mid-sale. endTime is immutable and never moves.
     function launchPresaleNow() external onlyOwner {
+        require(block.timestamp < startTime, "PorkelonPresale: already started");
         require(block.timestamp < endTime, "PorkelonPresale: already ended");
         startTime = block.timestamp;
         emit PresaleLaunched(startTime);
+    }
+
+    /// @notice Ownership transfer is two-step (Ownable2Step): the new
+    ///         owner must call acceptOwnership(). Renouncing is disabled
+    ///         (audit M-2) — it would trap the unsold allocation and,
+    ///         if done while paused, halt buys permanently.
+    function renounceOwnership() public view override onlyOwner {
+        revert("PorkelonPresale: renounce disabled");
     }
 
     /// @notice Halt buys (e.g. incident response). Does not affect recovery.
@@ -263,6 +325,9 @@ contract PorkelonPresale is Ownable, ReentrancyGuard, Pausable {
      * @notice After the sale ends, return the unsold PORK allocation to
      *         the owner. Cannot be called during the sale, so the owner
      *         can never pull the allocation out from under buyers.
+     * @dev Sweeps the entire PORK balance (audit L-6, accepted): fund
+     *      exactly the cap — overfunding and stray PORK transfers are
+     *      locked until endTime and then swept to the owner.
      */
     function recoverUnsoldTokens() external onlyOwner nonReentrant {
         require(block.timestamp > endTime, "PorkelonPresale: sale not ended");

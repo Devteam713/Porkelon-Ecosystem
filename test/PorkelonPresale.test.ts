@@ -25,8 +25,8 @@ describe("PorkelonPresale", function () {
     const end = overrides.endTime ?? start + 30 * DAY;
     const Factory = await ethers.getContractFactory("PorkelonPresale");
     const c = await Factory.deploy({
-      pork: pork.target,
-      usdt: usdt.target,
+      pork: overrides.pork ?? pork.target,
+      usdt: overrides.usdt ?? usdt.target,
       wallet: overrides.wallet ?? fundsWallet.address,
       maticRate: overrides.maticRate ?? RATE,
       usdtRate: overrides.usdtRate ?? RATE,
@@ -149,7 +149,10 @@ describe("PorkelonPresale", function () {
   });
 
   it("enforces the total cap", async function () {
-    const small = await deployPresale({ cap: ethers.parseUnits("150000", 18) });
+    const small = await deployPresale({
+      cap: ethers.parseUnits("150000", 18),
+      perWalletCap: ethers.parseUnits("150000", 18),
+    });
     await pork.mint(deployer.address, CAP);
     await pork.transfer(small.target, ethers.parseUnits("1000000", 18));
 
@@ -268,5 +271,137 @@ describe("PorkelonPresale", function () {
     await expect(
       deployPresale({ minPurchaseMatic: ethers.parseEther("6") })
     ).to.be.revertedWith("PorkelonPresale: MATIC min > max");
+  });
+
+  // ------------------------------------------------------------------
+  // Audit-fix regressions (2026-12-13 internal audit, fix-first list)
+  // ------------------------------------------------------------------
+
+  it("Anchor A parameters: 1 POL buys 6,298 PORK, 1 USDT buys 100,000", async function () {
+    const anchorA = await deployPresale({ maticRate: 6298n, usdtRate: 100_000n });
+    await pork.mint(deployer.address, CAP);
+    await pork.transfer(anchorA.target, ethers.parseUnits("1000000", 18));
+
+    expect(await anchorA.getPorkForMatic(ethers.parseEther("1"))).to.equal(
+      ethers.parseUnits("6298", 18)
+    );
+    expect(await anchorA.getPorkForUsdt(1_000_000n)).to.equal(
+      ethers.parseUnits("100000", 18)
+    );
+    await anchorA.connect(buyer).buyWithMatic({ value: ethers.parseEther("1") });
+    expect(await pork.balanceOf(buyer.address)).to.equal(
+      ethers.parseUnits("6298", 18)
+    );
+    await usdt.connect(buyer).approve(anchorA.target, 1_000_000n);
+    await anchorA.connect(buyer).buyWithUsdt(1_000_000n);
+    expect(await pork.balanceOf(buyer.address)).to.equal(
+      ethers.parseUnits("106298", 18)
+    );
+  });
+
+  it("M-1: fee-taking PORK reverts the buy instead of shorting the buyer", async function () {
+    const MockTaxToken = await ethers.getContractFactory("MockTaxToken");
+    const taxPork = await MockTaxToken.deploy(
+      "Porkelon",
+      "PORK",
+      ethers.parseUnits("1000000000", 18),
+      deployer.address,
+      100 // 1% transfer tax
+    );
+    await taxPork.waitForDeployment();
+    const feePresale = await deployPresale({ pork: taxPork.target });
+    // Funding itself is taxed: 500M sent, 495M lands (audit PoC-1).
+    await taxPork.transfer(feePresale.target, CAP);
+    expect(await taxPork.balanceOf(feePresale.target)).to.equal(
+      ethers.parseUnits("495000000", 18)
+    );
+
+    await usdt.connect(buyer).approve(feePresale.target, 1_000_000n);
+    await expect(feePresale.connect(buyer).buyWithUsdt(1_000_000n)).to.be.revertedWith(
+      "PorkelonPresale: PORK delivery shortfall"
+    );
+    // Atomic: buyer kept USDT, nothing recorded as sold.
+    expect(await usdt.balanceOf(buyer.address)).to.equal(1_000_000_000n);
+    expect(await feePresale.totalSold()).to.equal(0n);
+    expect(await taxPork.balanceOf(buyer.address)).to.equal(0n);
+
+    await expect(
+      feePresale.connect(buyer).buyWithMatic({ value: ethers.parseEther("1") })
+    ).to.be.revertedWith("PorkelonPresale: PORK delivery shortfall");
+    expect(await feePresale.totalSold()).to.equal(0n);
+  });
+
+  it("M-2: ownership transfer is two-step; renounce is disabled", async function () {
+    await presale.transferOwnership(buyer2.address);
+    // Not yet transferred: deployer is still owner, buyer2 is pending.
+    expect(await presale.owner()).to.equal(deployer.address);
+    expect(await presale.pendingOwner()).to.equal(buyer2.address);
+    await expect(presale.connect(buyer2).pause()).to.be.revertedWithCustomError(
+      presale,
+      "OwnableUnauthorizedAccount"
+    );
+
+    await presale.connect(buyer2).acceptOwnership();
+    expect(await presale.owner()).to.equal(buyer2.address);
+    expect(await presale.pendingOwner()).to.equal(ethers.ZeroAddress);
+
+    await expect(presale.connect(buyer2).renounceOwnership()).to.be.revertedWith(
+      "PorkelonPresale: renounce disabled"
+    );
+    expect(await presale.owner()).to.equal(buyer2.address);
+  });
+
+  it("L-2: launchPresaleNow is launch-early only, once", async function () {
+    // Default fixture already started: launching now must revert.
+    await expect(presale.launchPresaleNow()).to.be.revertedWith(
+      "PorkelonPresale: already started"
+    );
+
+    const now = await time.latest();
+    const future = await deployPresale({
+      startTime: now + 7 * DAY,
+      endTime: now + 37 * DAY,
+    });
+    await future.launchPresaleNow(); // early launch: allowed
+    const launchedAt = await future.startTime();
+    await time.increase(3600);
+    await expect(future.launchPresaleNow()).to.be.revertedWith(
+      "PorkelonPresale: already started"
+    );
+    expect(await future.startTime()).to.equal(launchedAt);
+  });
+
+  it("L-3: constructor rejects pork==usdt, zero minimums, per-wallet > cap", async function () {
+    await expect(deployPresale({ usdt: pork.target })).to.be.revertedWith(
+      "PorkelonPresale: PORK and USDT must differ"
+    );
+    await expect(deployPresale({ minPurchaseMatic: 0n })).to.be.revertedWith(
+      "PorkelonPresale: zero min MATIC purchase"
+    );
+    await expect(deployPresale({ minPurchaseUsdt: 0n })).to.be.revertedWith(
+      "PorkelonPresale: zero min USDT purchase"
+    );
+    await expect(
+      deployPresale({ cap: ethers.parseUnits("1000", 18) })
+    ).to.be.revertedWith("PorkelonPresale: per-wallet cap exceeds total cap");
+  });
+
+  it("L-5: isActive reflects pause/allocation; sellable is the honest amount", async function () {
+    const unfunded = await deployPresale();
+    expect(await unfunded.isActive()).to.equal(false);
+    expect(await unfunded.sellable()).to.equal(0n);
+    expect(await unfunded.remainingCap()).to.equal(CAP); // headroom only
+
+    // Partially funded: sellable tracks the balance, not the cap.
+    await pork.mint(deployer.address, CAP);
+    await pork.transfer(unfunded.target, ethers.parseUnits("50000", 18));
+    expect(await unfunded.sellable()).to.equal(ethers.parseUnits("50000", 18));
+    expect(await unfunded.isActive()).to.equal(true);
+
+    await presale.pause();
+    expect(await presale.isActive()).to.equal(false);
+    await presale.unpause();
+    expect(await presale.isActive()).to.equal(true);
+    expect(await presale.sellable()).to.equal(CAP);
   });
 });

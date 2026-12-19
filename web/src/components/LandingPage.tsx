@@ -79,7 +79,7 @@ const LandingPage: React.FC = () => (
           href="#presale"
           className="px-8 py-3 bg-pink-500 hover:bg-pink-600 rounded-full font-bold text-lg transition-colors"
         >
-          Join the Presale
+          Presale — On Hold
         </a>
         <a
           href="https://t.me/prklntokn"

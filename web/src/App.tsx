@@ -1,9 +1,6 @@
 import React from 'react';
-import { useWeb3 } from './hooks/useWeb3';
 import Header from './components/Header';
 import LandingPage from './components/LandingPage';
-import WalletConnect from './components/WalletConnect';
-import PresaleForm from './components/PresaleForm';
 import Footer from './components/Footer';
 
 /** Shown in place of a dApp widget when contracts aren't deployed yet. */
@@ -18,28 +15,10 @@ const ComingSoon: React.FC<{ label: string }> = ({ label }) => (
 );
 
 const App: React.FC = () => {
-  const {
-    account,
-    walletStatus,
-    contractsDeployed,
-    presale,
-    connectWallet,
-    switchToBaseSepolia,
-    buyTokens,
-    claimTokens,
-    error,
-  } = useWeb3();
 
   return (
     <div className="min-h-screen flex flex-col items-center text-white bg-gradient-to-br from-purple-600 to-indigo-800">
       <Header />
-      {error && (
-        <div className="max-w-3xl w-full mx-auto mt-4 px-4">
-          <div className="p-4 bg-red-500/20 border border-red-400/30 rounded-lg text-center">
-            <p className="text-red-200">{error}</p>
-          </div>
-        </div>
-      )}
       <main className="w-full">
         <LandingPage />
       </main>
@@ -54,26 +33,15 @@ const App: React.FC = () => {
             Porkelon Presale
           </h2>
           <p className="text-center text-sm text-gray-300 mb-6">
-            Base Sepolia testnet · 1 USDC = 66,666.67 $PORK
+            Presale on hold — not open yet. No purchases are being accepted.
           </p>
-          {contractsDeployed ? (
-            <>
-              <WalletConnect
-                account={account}
-                walletStatus={walletStatus}
-                connectWallet={connectWallet}
-                switchToBaseSepolia={switchToBaseSepolia}
-              />
-              <PresaleForm
-                account={account}
-                presale={presale}
-                buyTokens={buyTokens}
-                claimTokens={claimTokens}
-              />
-            </>
-          ) : (
-            <ComingSoon label="The presale" />
-          )}
+          <div className="text-center py-8 px-4">
+            <p className="text-lg font-semibold">Presale — On Hold</p>
+            <p className="text-sm text-gray-300 mt-2 max-w-md mx-auto">
+              No wallet connection is needed or requested. Trade $PORK on MintMe meanwhile.
+            </p>
+            <a href="https://www.mintme.com/token/Porkelon" target="_blank" rel="noopener noreferrer" className="inline-block mt-4 px-6 py-2 bg-pink-500 hover:bg-pink-600 rounded-full font-bold">Trade on MintMe</a>
+          </div>
         </section>
 
         {/* Ecosystem Section */}

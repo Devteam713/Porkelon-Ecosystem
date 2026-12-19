@@ -30,6 +30,11 @@ const Footer: React.FC = () => (
         🌐 Website
       </a>
     </p>
+    <p className="mt-3">
+      <a href="https://www.mintme.com/token/Porkelon" target="_blank" rel="noopener noreferrer">
+        <img src="https://www.mintme.com/maintenance-assets/logo.png" height="32" alt="Trade Porkelon on MintMe" className="inline-block" />
+      </a>
+    </p>
   </footer>
 );
 
